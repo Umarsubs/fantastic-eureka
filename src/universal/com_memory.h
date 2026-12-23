@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstddef>  // offsetof for the layout static_asserts below (added by the build kit)
+
 #include <script/scr_stringlist.h>
 #include "q_shared.h"
 #include <qcommon/mem_track.h>

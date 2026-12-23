@@ -599,6 +599,23 @@ void CL_ParseServerMessage(int localClientNum, msg_t *msg)
             case svc_snapshot:
                 CL_ParseSnapshot(localClientNum, &msgCompressed);
                 continue;
+            case svc_configclient:
+            {
+                const int32_t seq = MSG_ReadLong(&msgCompressed);
+                const int clientnum = MSG_ReadByte(&msgCompressed);
+                const char *cname = MSG_ReadString(&msgCompressed);
+                const char *clantag = MSG_ReadString(&msgCompressed);
+                (void)clientnum;
+                (void)cname;
+                (void)clantag;
+                clientConnection_t *clc = CL_GetLocalClientConnection(localClientNum);
+                if (clc && clc->cod4x && seq == clc->cod4x->serverConfigDataSequence + 1)
+                {
+                    clc->cod4x->serverConfigDataSequence = seq;
+                }
+                continue;
+            }
+
             default:
             {
                 BADPACKET(msg->data, msg->cursize);
@@ -1248,3 +1265,240 @@ void CL_ParseCommandString(int localClientNum, msg_t *msg)
     }
 }
 
+void CL_ParseGamestateXProto(int localClientNum, const uint8_t *data, size_t length)
+{
+    if (!data || length < 9)
+    {
+        Com_Error(ERR_DROP, "CL_ParseGamestateXProto: truncated gamestate payload (%u bytes)", static_cast<unsigned>(length));
+        return;
+    }
+
+    // Preserve per-connection xproto state across CL_ClearState
+    clientConnection_t *clc = CL_GetLocalClientConnection(localClientNum);
+    const uint8_t savedXprotoMode = clc->xprotoMode;
+    const uint32_t savedXprotoLevel = clc->xprotoLevel;
+    Cod4xConnState *savedCod4x = clc->cod4x;
+
+    Con_Close(localClientNum);
+    clc->connectPacketCount = 0;
+    CL_ClearState(localClientNum);
+
+    clc->xprotoMode = savedXprotoMode;
+    clc->xprotoLevel = savedXprotoLevel;
+    clc->cod4x = savedCod4x;
+
+    Vec3Clear(cls.mapCenter);
+
+    msg_t msg;
+    MSG_Init(&msg, const_cast<uint8_t *>(data), static_cast<int>(length));
+    msg.cursize = static_cast<int>(length);
+    MSG_BeginReading(&msg);
+    MSG_ClearLastReferencedEntity(&msg);
+
+    // Reliable Command 1 writes svc_gamestate (1 byte) followed by serverCommandSequence (4 bytes)
+    const int firstByte = MSG_ReadByte(&msg);
+    if (firstByte != svc_gamestate)
+    {
+        msg.readcount = 0;
+        msg.bit = 0;
+    }
+
+    clc->serverCommandSequence = MSG_ReadLong(&msg);
+
+    clientActive_t *cl = CL_GetLocalClientGlobals(localClientNum);
+    cl->gameState.dataCount = 1;
+    if (clc->cod4x)
+    {
+        memset(&clc->cod4x->extGameState, 0, sizeof(clc->cod4x->extGameState));
+        clc->cod4x->extGameState.dataCount = 1;
+    }
+
+    while (!msg.overflowed)
+    {
+        const int cmd = MSG_ReadByte(&msg);
+        if (cmd == svc_EOF)
+            break;
+
+        switch (cmd)
+        {
+            case svc_nop:
+                break;
+
+            case svc_configstring:
+            {
+                const int numConfigStrings = MSG_ReadLong(&msg);
+                if (numConfigStrings <= 0 || numConfigStrings > 2 * MAX_CONFIGSTRINGS)
+                {
+                    Com_Error(ERR_DROP, "CL_ParseGamestateXProto: invalid configstring count %d", numConfigStrings);
+                    return;
+                }
+
+                int currentConstConfigString = 0;
+                int lastStringIndex = -1;
+
+                for (int k = 0; k < numConfigStrings; ++k)
+                {
+                    const int configStringIndex = MSG_ReadLong(&msg);
+                    if (configStringIndex <= lastStringIndex || configStringIndex >= 2 * MAX_CONFIGSTRINGS)
+                    {
+                        Com_Error(ERR_DROP, "CL_ParseGamestateXProto: invalid configstring index %d (last %d)", configStringIndex, lastStringIndex);
+                        return;
+                    }
+
+                    while (constantConfigStrings[currentConstConfigString].configStringNum
+                        && constantConfigStrings[currentConstConfigString].configStringNum < configStringIndex)
+                    {
+                        const int constIdx = constantConfigStrings[currentConstConfigString].configStringNum;
+                        const char *cs = constantConfigStrings[currentConstConfigString].configString;
+                        const uint len = strlen(cs);
+                        gameState_t *targetGs = (constIdx >= MAX_CONFIGSTRINGS && clc->cod4x) ? &clc->cod4x->extGameState : &cl->gameState;
+                        const int slot = (constIdx >= MAX_CONFIGSTRINGS) ? (constIdx - MAX_CONFIGSTRINGS) : constIdx;
+                        if (slot >= 0 && slot < MAX_CONFIGSTRINGS)
+                        {
+                            if ((int)(len + targetGs->dataCount + 1) > MAX_GAMESTATE_CHARS)
+                            {
+                                Com_Error(ERR_DROP, "MAX_GAMESTATE_CHARS exceeded");
+                                return;
+                            }
+                            targetGs->stringOffsets[slot] = targetGs->dataCount;
+                            memcpy(&targetGs->stringData[targetGs->dataCount], cs, len + 1);
+                            targetGs->dataCount += len + 1;
+                        }
+                        ++currentConstConfigString;
+                    }
+
+                    if (constantConfigStrings[currentConstConfigString].configStringNum
+                        && constantConfigStrings[currentConstConfigString].configStringNum == configStringIndex)
+                    {
+                        ++currentConstConfigString;
+                    }
+
+                    const char *s = MSG_ReadBigString(&msg);
+                    const uint len = strlen(s);
+                    gameState_t *targetGs = (configStringIndex >= MAX_CONFIGSTRINGS && clc->cod4x) ? &clc->cod4x->extGameState : &cl->gameState;
+                    const int slot = (configStringIndex >= MAX_CONFIGSTRINGS) ? (configStringIndex - MAX_CONFIGSTRINGS) : configStringIndex;
+                    if (slot >= 0 && slot < MAX_CONFIGSTRINGS)
+                    {
+                        if ((int)(len + targetGs->dataCount + 1) > MAX_GAMESTATE_CHARS)
+                        {
+                            Com_Error(ERR_DROP, "MAX_GAMESTATE_CHARS exceeded");
+                            return;
+                        }
+                        targetGs->stringOffsets[slot] = targetGs->dataCount;
+                        memcpy(&targetGs->stringData[targetGs->dataCount], s, len + 1);
+                        targetGs->dataCount += len + 1;
+                    }
+
+                    lastStringIndex = configStringIndex;
+                }
+
+                while (constantConfigStrings[currentConstConfigString].configStringNum)
+                {
+                    const int constIdx = constantConfigStrings[currentConstConfigString].configStringNum;
+                    const char *cs = constantConfigStrings[currentConstConfigString].configString;
+                    const uint len = strlen(cs);
+                    gameState_t *targetGs = (constIdx >= MAX_CONFIGSTRINGS && clc->cod4x) ? &clc->cod4x->extGameState : &cl->gameState;
+                    const int slot = (constIdx >= MAX_CONFIGSTRINGS) ? (constIdx - MAX_CONFIGSTRINGS) : constIdx;
+                    if (slot >= 0 && slot < MAX_CONFIGSTRINGS)
+                    {
+                        if ((int)(len + targetGs->dataCount + 1) > MAX_GAMESTATE_CHARS)
+                        {
+                            Com_Error(ERR_DROP, "MAX_GAMESTATE_CHARS exceeded");
+                            return;
+                        }
+                        targetGs->stringOffsets[slot] = targetGs->dataCount;
+                        memcpy(&targetGs->stringData[targetGs->dataCount], cs, len + 1);
+                        targetGs->dataCount += len + 1;
+                    }
+                    ++currentConstConfigString;
+                }
+
+                CL_ParseMapCenter(localClientNum);
+                break;
+            }
+
+            case svc_baseline:
+            {
+                const uint newnum = MSG_ReadEntityIndex(&msg, 10);
+                if (newnum >= MAX_BASELINES)
+                {
+                    Com_Error(ERR_DROP, "Baseline number out of range: %i", newnum);
+                    return;
+                }
+
+                entityState_s *to = &cl->entityBaselines[newnum];
+                static constexpr entityState_s dummy{};
+                MSG_ReadDeltaEntity(&msg, 0, &dummy, to, newnum);
+                break;
+            }
+
+            case svc_configclient:
+            {
+                const int clientnum = MSG_ReadByte(&msg);
+                const char *cname = MSG_ReadString(&msg);
+                const char *clantag = MSG_ReadString(&msg);
+                if (clientnum < 0 || clientnum >= 64)
+                {
+                    Com_Error(ERR_DROP, "CL_ParseGamestateXProto: bad client num %d in gamestate", clientnum);
+                    return;
+                }
+                (void)cname;
+                (void)clantag;
+                break;
+            }
+
+            default:
+            {
+                Com_PrintError(CON_CHANNEL_ERROR,
+                    "CL_ParseGamestateXProto: bad command byte %d at offset %d/%u\n",
+                    cmd, msg.readcount - 1, static_cast<unsigned>(length));
+                MSG_Discard(&msg);
+                return;
+            }
+        }
+    }
+	
+    // Normalize CoD4x configstring 2 ("cod21 ...") to "cod" so cgame_mp passes its game version check
+    if (cl->gameState.stringOffsets[2] > 0)
+    {
+        char *cs2 = &cl->gameState.stringData[cl->gameState.stringOffsets[2]];
+        if (!I_strnicmp(cs2, "cod21", 5) || !I_strnicmp(cs2, "cod17", 5) || !I_strnicmp(cs2, "cod18", 5))
+        {
+            strcpy(cs2, "cod");
+        }
+    }
+
+    // Trailing CoD4x Protocol-21 gamestate trailer:
+    // serverConfigDataSequence (i32), clientNum (i32), checksumFeed (i32), dbChecksumFeed (i32)
+    const int32_t cfgDataSeq = MSG_ReadLong(&msg);
+    if (clc->cod4x)
+    {
+        clc->cod4x->serverConfigDataSequence = cfgDataSeq;
+    }
+
+    clc->clientNum = MSG_ReadLong(&msg);
+    if (clc->clientNum < 0 || clc->clientNum >= 64)
+    {
+        Com_PrintError(CON_CHANNEL_ERROR, "CL_ParseGamestateXProto: bad clientNum %i\n", clc->clientNum);
+        clc->clientNum = 0;
+    }
+
+    clc->checksumFeed = MSG_ReadLong(&msg);
+    const int32_t dbChecksumFeed = MSG_ReadLong(&msg);
+    (void)dbChecksumFeed;
+
+    if (IsFastFileLoad())
+        DB_SyncXAssets();
+
+    CL_SystemInfoChanged(localClientNum);
+    cls.gameDirChanged = fs_gameDirVar->modified;
+
+    if (FS_NeedRestart(clc->checksumFeed))
+        FS_Restart(localClientNum, clc->checksumFeed);
+
+    if (net_lanauthorize->current.enabled || !Sys_IsLANAddress(clc->serverAddress))
+        CL_RequestAuthorization(localClientNum);
+
+    CL_InitDownloads(localClientNum);
+    Dvar_SetInt(cl_paused, 0);
+}

@@ -2,6 +2,8 @@
 #ifndef KISAK_MP
 #error This File is MultiPlayer Only
 #endif
+#include <cstring>
+#include <string>
 #include "client_mp.h"
 #include "cl_auth.h"
 #include "cl_connection_mp.h"
@@ -111,28 +113,73 @@ void CL_CheckForResend(int localClientNum)
                     }
                 }
                 break;
+				
             case CA_CHALLENGING:
                 v3 = Dvar_InfoString(localClientNum, 2);
                 I_strncpyz(dest, v3, 1024);
-                v4 = va("%i", 1);
-                Info_SetValueForKey(dest, "protocol", v4);
-                v5 = va("%i", clc->challenge);
-                Info_SetValueForKey(dest, "challenge", v5);
-                if (!clc->qport)
-                    MyAssertHandler(".\\client_mp\\cl_main_mp.cpp", 2980, 0, "%s", "clc->qport != 0");
-                v6 = va("%i", clc->qport);
-                Info_SetValueForKey(dest, "qport", v6);
-                qmemcpy(src, "connect \"", 9);
-                count = &dest[strlen(dest) + 1] - &dest[1];
-                memcpy(&src[9], dest, count);
-                src[count + 9] = 34;
-                src[count + 10] = 0;
-                pktlen = count + 10;
-                memcpy(pkt, src, count + 10);
-                //PbClientConnecting(2, pkt, &pktlen);
-                NET_OutOfBandData((netsrc_t)localClientNum, clc->serverAddress, src, count + 10);
+                if (clc->xprotoMode == 0)
+                {
+                    v4 = va("%i", 1);
+                    Info_SetValueForKey(dest, "protocol", v4);
+                    v5 = va("%i", clc->challenge);
+                    Info_SetValueForKey(dest, "challenge", v5);
+                    if (!clc->qport)
+                        MyAssertHandler(".\\client_mp\\cl_main_mp.cpp", 2980, 0, "%s", "clc->qport != 0");
+                    v6 = va("%i", clc->qport);
+                    Info_SetValueForKey(dest, "qport", v6);
+                    qmemcpy(src, "connect \"", 9);
+                    count = &dest[strlen(dest) + 1] - &dest[1];
+                    memcpy(&src[9], dest, count);
+                    src[count + 9] = 34;
+                    src[count + 10] = 0;
+                    pktlen = count + 10;
+                    memcpy(pkt, src, count + 10);
+                    NET_OutOfBandData((netsrc_t)localClientNum, clc->serverAddress, src, count + 10);
+                }
+                else
+                {
+                    if (!clc->qport)
+                        MyAssertHandler(".\\client_mp\\cl_main_mp.cpp", 2980, 0, "%s", "clc->qport != 0");
+                    uint16_t qport16 = static_cast<uint16_t>(clc->qport);
+                    if (qport16 == 0)
+                        qport16 = 1;
+                    std::string base(dest, strnlen(dest, sizeof(dest)));
+                    if (!base.empty() && base[0] != '\\')
+                        base.insert(base.begin(), '\\');
+                    std::string userinfo;
+                    std::string resolvedXver;
+                    bool usedFallback = false;
+                    const char *configuredXver = (xver && xver->current.string) ? xver->current.string : xproto::kDefaultXver;
+                    xproto::ResolveXver(configuredXver, &resolvedXver, &usedFallback);
+                    if (usedFallback)
+                    {
+                        Com_PrintWarning(CON_CHANNEL_CLIENT, "Invalid xver '%s'; falling back to '%s'\n", configuredXver, resolvedXver.c_str());
+                    }
+                    if (!xproto::BuildXProtoConnectUserInfo(base, clc->challenge, static_cast<uint32_t>(qport16), resolvedXver.c_str(), &userinfo))
+                    {
+                        CL_Cod4x_ResetConnection(clc);
+                        Com_Error(ERR_DROP, "Failed to build CoD4x xproto connect userinfo (qport=%u, base='%s')", qport16, base.c_str());
+                        break;
+                    }
+                    if (userinfo.size() + 11 > sizeof(src))
+                    {
+                        CL_Cod4x_ResetConnection(clc);
+                        Com_Error(ERR_DROP, "CoD4x xproto connect userinfo overflow");
+                        break;
+                    }
+                    memcpy(src, "connect \"", 9);
+                    count = static_cast<uint32_t>(userinfo.size());
+                    memcpy(&src[9], userinfo.data(), count);
+                    src[count + 9] = '"';
+                    src[count + 10] = 0;
+                    pktlen = count + 10;
+                    memcpy(pkt, src, count + 10);
+                    NET_OutOfBandData((netsrc_t)localClientNum, clc->serverAddress, src, count + 10);
+                }
+
                 dvar_modifiedFlags &= ~2u;
                 break;
+
             case CA_SENDINGSTATS:
                 MSG_Init(&buf, msgBuffer, 2048);
                 MSG_WriteString(&buf, "stats");

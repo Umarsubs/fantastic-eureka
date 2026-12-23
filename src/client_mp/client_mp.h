@@ -3,6 +3,8 @@
 
 #include <qcommon/ent.h>
 #include <qcommon/net_chan_mp.h>
+#include <qcommon/net_reliable_mp.h>
+#include <client_mp/cl_cod4x_mp.h>
 
 #include <bgame/bg_local.h>
 
@@ -29,7 +31,14 @@ enum svc_ops_e : __int32
     svc_download = 0x5,
     svc_snapshot = 0x6,
     svc_EOF = 0x7,
+    svc_steamcommands = 0x8,
+    svc_statscommands = 0x9,
+    svc_configdata = 0xA,
+    svc_configclient = 0xB,
+    svc_acdata = 0xC,
 };
+
+
 
 struct serverAddress_t // sizeof=0x6
 {                                       // ...
@@ -296,6 +305,20 @@ struct clientActive_t // sizeof=0x1B1BDC
     float vehicleViewPitch;
 };
 
+struct Cod4xConnState
+{
+    net_reliable::Channel reliable;
+    xproto::ReliableInbox inbox;
+    uint32_t qport = 0;
+    bool reliableReady = false;
+    uint64_t clockMs = 0;
+    uint32_t lastRealtime = 0;
+    bool hasLastRealtime = false;
+    int32_t serverConfigDataSequence = 0;
+    gameState_t extGameState{};
+};
+
+
 struct clientConnection_t // sizeof=0x615E8
 {                                       // ...
     int32_t qport;
@@ -341,6 +364,10 @@ struct clientConnection_t // sizeof=0x615E8
     // padding byte
     // padding byte
     int32_t statPacketSendTime[7];
+	uint8_t xprotoMode;       // 0 = legacy, 1 = xproto; zeroed memory is valid
+    uint32_t xprotoLevel;     // parsed xproto level (0 for bare `xproto`)
+    Cod4xConnState *cod4x;    // owned per-connection state; nullptr on legacy path
+
 };
 
 
@@ -691,6 +718,8 @@ float (*CL_GetMapCenter())[3];
 void KISAK_NULLSUB();
 int32_t CL_GetLocalClientActiveCount();
 void CL_InitDedicated();
+void CL_Cod4x_ResetConnection(clientConnection_t *clc);
+
 
 extern const dvar_t *cl_conXOffset;
 extern const dvar_t *cl_hudDrawsBehindsUI;
@@ -753,6 +782,8 @@ extern const dvar_t *cl_yawspeed;
 extern const dvar_t *cl_hudDrawsBehindUI;
 extern const dvar_t *cl_voice;
 extern const dvar_t *name;
+extern const dvar_t *xver;
+
 
 //extern ping_t *cl_pinglist;
 extern ping_t cl_pinglist[16];
@@ -1005,7 +1036,9 @@ void CL_ParsePacketClients(
     clSnapshot_t *oldframe,
     clSnapshot_t *newframe);
 void CL_ParseGamestate(int localClientNum, msg_t *msg);
+void CL_ParseGamestateXProto(int localClientNum, const uint8_t *data, size_t length);
 void CL_ParseCommandString(int32_t localClientNum, msg_t *msg);
+
 
 
 

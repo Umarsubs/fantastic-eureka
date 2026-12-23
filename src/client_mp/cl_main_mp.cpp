@@ -117,6 +117,8 @@ const dvar_t *cl_talking;
 const dvar_t *cl_hudDrawsBehindUI;
 const dvar_t *cl_voice;
 const dvar_t *name;
+const dvar_t *xver;
+
 
 serverStatus_s cl_serverStatusList[16];
 int32_t serverStatusCount;
@@ -436,6 +438,114 @@ void CL_ClearStaticDownload()
     DL_CancelDownload();
 }
 
+void CL_Cod4x_ResetConnection(clientConnection_t *clc)
+{
+    if (!clc)
+        return;
+    delete clc->cod4x;
+    clc->cod4x = nullptr;
+    clc->xprotoMode = 0;
+    clc->xprotoLevel = 0;
+}
+
+namespace {
+uint32_t CL_Cod4x_ReadLE32(const uint8_t *p)
+{
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+uint64_t CL_Cod4x_AdvanceClockMs(Cod4xConnState *state)
+{
+    const uint32_t now = static_cast<uint32_t>(cls.realtime);
+    if (!state->hasLastRealtime)
+    {
+        state->lastRealtime = now;
+        state->clockMs = now;
+        state->hasLastRealtime = true;
+        return state->clockMs;
+    }
+    const uint32_t delta = now - state->lastRealtime;
+    state->lastRealtime = now;
+    state->clockMs += static_cast<uint64_t>(delta);
+    return state->clockMs;
+}
+
+bool CL_Cod4x_SendSinkCallback(void *user, const uint8_t *packet, size_t length)
+{
+    const int localClientNum = static_cast<int>(reinterpret_cast<intptr_t>(user));
+    clientConnection_t *clc = CL_GetLocalClientConnection(localClientNum);
+    return NET_SendPacket(static_cast<netsrc_t>(localClientNum), static_cast<int>(length), const_cast<uint8_t *>(packet), clc->serverAddress) != 0;
+}
+
+void CL_Cod4x_PumpReliable(int localClientNum)
+{
+    clientConnection_t *clc = CL_GetLocalClientConnection(localClientNum);
+    if (!clc || clc->xprotoMode != 1 || !clc->cod4x || !clc->cod4x->reliableReady)
+        return;
+
+    Cod4xConnState *state = clc->cod4x;
+    const uint64_t nowMs = CL_Cod4x_AdvanceClockMs(state);
+    net_reliable::SendSink sink;
+    sink.user = reinterpret_cast<void *>(static_cast<intptr_t>(localClientNum));
+    sink.send = CL_Cod4x_SendSinkCallback;
+
+    if (state->reliable.Pump(nowMs, 8, sink) != net_reliable::Status::Ok)
+    {
+        CL_Cod4x_ResetConnection(clc);
+        Com_Error(ERR_DROP, "CoD4x reliable transport send failure");
+    }
+}
+
+void CL_Cod4x_ProcessInbox(int localClientNum)
+{
+    clientConnection_t *clc = CL_GetLocalClientConnection(localClientNum);
+    if (!clc || clc->xprotoMode != 1 || !clc->cod4x || !clc->cod4x->reliableReady)
+        return;
+
+    Cod4xConnState *state = clc->cod4x;
+    uint32_t command = 0;
+    std::vector<uint8_t> body;
+    while (state->inbox.Next(&command, &body))
+    {
+        switch (xproto::ClassifyReliableCommand(command))
+        {
+        case xproto::JoinAction::ReplyStatsNone:
+        {
+            const std::vector<uint8_t> reply = xproto::BuildStatsNoneReply();
+            if (reply.empty() || state->reliable.QueueMessage(reply.data(), reply.size()) != net_reliable::Status::Ok)
+            {
+                CL_Cod4x_ResetConnection(clc);
+                Com_Error(ERR_DROP, "Failed to queue CoD4x stats reply");
+                return;
+            }
+            CL_Cod4x_PumpReliable(localClientNum);
+            break;
+        }
+        case xproto::JoinAction::FailAuthUnsupported:
+        {
+            CL_Cod4x_ResetConnection(clc);
+            Com_Error(ERR_DROP, "This CoD4x server requires authentication; only sv_noauth 1 servers are supported by this client.");
+            return;
+        }
+        case xproto::JoinAction::PassToProtocol21:
+        {
+            CL_ParseGamestateXProto(localClientNum, body.data(), body.size());
+            if (!clc->cod4x || clc->xprotoMode != 1)
+                return;
+            break;
+        }
+        case xproto::JoinAction::Unknown:
+        default:
+            Com_DPrintf(CON_CHANNEL_CLIENT, "CoD4x: ignoring unknown reliable command %u (%u bytes)\n", command, static_cast<unsigned>(body.size()));
+            break;
+        }
+    }
+}
+} // namespace
+
 void CL_Disconnect(int32_t localClientNum)
 {
     CL_ResetConnectionHandshake(localClientNum);
@@ -490,7 +600,10 @@ void CL_Disconnect(int32_t localClientNum)
         Ragdoll_Shutdown();
         CL_ClearMutedList();
         if (connstate >= CA_CONNECTED)
+        {
+            CL_Cod4x_ResetConnection(clc);
             memset(clc, 0, sizeof(clientConnection_t));
+        }
         clientUIActives[localClientNum].connectionState = CA_DISCONNECTED;
         if (!cls.wwwDlDisconnected)
             CL_ClearStaticDownload();
@@ -1328,6 +1441,32 @@ char CL_PacketEvent(int localClientNum, netadr_t from, msg_t *msg, int32_t time)
             if (NET_CompareAdr(from, clc->netchan.remoteAddress))
             {
                 clc->lastPacketTime = cls.realtime;
+                if (clc->xprotoMode == 1 && clc->cod4x && clc->cod4x->reliableReady &&
+                    msg->cursize >= 20 && CL_Cod4x_ReadLE32(msg->data) == net_reliable::kMagic)
+                {
+                    Cod4xConnState *state = clc->cod4x;
+                    const uint64_t nowMs = CL_Cod4x_AdvanceClockMs(state);
+                    net_reliable::ReceiveInfo info;
+                    if (state->reliable.Receive(msg->data, static_cast<size_t>(msg->cursize), nowMs, &info) == net_reliable::Status::Ok)
+                    {
+                        uint8_t drainBuf[2048];
+                        for (;;)
+                        {
+                            const size_t n = state->reliable.Drain(drainBuf, sizeof(drainBuf));
+                            if (n == 0)
+                                break;
+                            if (!state->inbox.Append(drainBuf, n))
+                            {
+                                CL_Cod4x_ResetConnection(clc);
+                                Com_Error(ERR_DROP, "CoD4x reliable command stream framing error");
+                                return 0;
+                            }
+                        }
+                        CL_Cod4x_ProcessInbox(localClientNum);
+                        CL_Cod4x_PumpReliable(localClientNum);
+                    }
+                    return 1;
+                }
                 if (Netchan_Process(&clc->netchan, msg))
                 {
                     headerBytes = msg->readcount;
@@ -1569,7 +1708,9 @@ void CL_Frame(int localClientNum)
         CL_UpdateColor(localClientNum);
         CL_CheckUserinfo(localClientNum);
         CL_CheckForResend(localClientNum);
+        CL_Cod4x_PumpReliable(localClientNum);
         CL_CheckTimeout(localClientNum);
+
 
         if (DL_InProgress())
             CL_WWWDownload();
@@ -2949,6 +3090,11 @@ void CL_InitOnceForAllClients()
 #endif
     cl_keyCodeOnly = Dvar_RegisterBool("cl_keyCodeOnly", false, DVAR_ARCHIVE,
         "Join remote servers with your CoD4 key code (codkey.txt in the home folder) even when Steam is running");
+    xver = Dvar_RegisterString(
+        "xver",
+        xproto::kDefaultXver,
+        DVAR_ARCHIVE,
+        "CoD4x client sub-version sent in xproto connect userinfo (1-7 chars; ignored by legacy servers)");
     // KISAK: Steam_Init reads +set cl_steam from the command line before
     // Com_Init (src/universal/steam_optin.h). Registered so "cl_steam" shows
     // what the game started with. Not DVAR_INIT: the command line's own +set

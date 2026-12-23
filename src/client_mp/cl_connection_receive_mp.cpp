@@ -2,6 +2,7 @@
 #ifndef KISAK_MP
 #error This File is MultiPlayer Only
 #endif
+#include <new>
 #include "client_mp.h"
 #include "cl_connection_mp.h"
 #include <cerrno>
@@ -31,6 +32,41 @@ bool ReadHandshakeInteger(const char *text, int32_t *value)
     *value = static_cast<int32_t>(parsed);
     return true;
 }
+
+bool CL_Cod4x_StartReliable(clientConnection_t *clc)
+{
+    if (!clc->cod4x)
+    {
+        clc->cod4x = new (std::nothrow) Cod4xConnState();
+        if (!clc->cod4x)
+            return false;
+    }
+    Cod4xConnState *state = clc->cod4x;
+    if (state->reliableReady)
+        return true;
+
+    if (clc->qport == 0)
+        return false;
+
+    uint16_t qport16 = static_cast<uint16_t>(clc->qport);
+    if (qport16 == 0)
+        qport16 = 1;
+
+    net_reliable::Config cfg;
+    cfg.qport = static_cast<uint32_t>(qport16);
+    if (state->reliable.Init(cfg) != net_reliable::Status::Ok)
+        return false;
+
+    state->inbox.Reset();
+    state->qport = static_cast<uint32_t>(qport16);
+    state->reliableReady = true;
+    state->clockMs = static_cast<uint64_t>(static_cast<uint32_t>(cls.realtime));
+    state->lastRealtime = static_cast<uint32_t>(cls.realtime);
+    state->hasLastRealtime = true;
+    return true;
+}
+
+
 }
 
 char CL_ConnectionlessPacket(int localClientNum, netadr_t from, msg_t *msg, int32_t time)
@@ -80,14 +116,14 @@ char CL_ConnectionlessPacket(int localClientNum, netadr_t from, msg_t *msg, int3
                 }
             }
         }
-        success = CL_DispatchConnectionlessPacket(localClientNum, from, msg, time);
+        success = CL_DispatchConnectionlessPacket(localClientNum, from, msg, time, s, lineLength);
         Cmd_EndTokenizedString();
         return success;
     }
 }
 
 char printBuf[2048];
-char CL_DispatchConnectionlessPacket(int localClientNum, netadr_t from, msg_t *msg, int32_t time)
+char CL_DispatchConnectionlessPacket(int localClientNum, netadr_t from, msg_t *msg, int32_t time, const char *commandLine, int commandLineLength)
 {
     const char *v5; // eax
     const char *v6; // eax
@@ -349,6 +385,23 @@ char CL_DispatchConnectionlessPacket(int localClientNum, netadr_t from, msg_t *m
                         v18 = (char *)Cmd_Argv(1);
                     if (I_stricmp(v18, fs_gameDirVar->current.string))
                         LiveStorage_ReadStatsFromDir(v18);
+					
+                    if (clc->xprotoMode == 1)
+                    {
+                        if (!CL_Cod4x_StartReliable(clc))
+                        {
+                            CL_Cod4x_ResetConnection(clc);
+                            Com_Error(ERR_DROP, "Failed to initialize CoD4x reliable transport");
+                            return 0;
+                        }
+                        clientUIActives[localClientNum].connectionState = CA_CONNECTED;
+                        clc->statPacketsToSend = 0;
+                        clc->lastPacketTime = cls.realtime;
+                        clc->lastPacketSentTime = -9999;
+                        return 1;
+                    }
+
+					
                     if (localClientNum)
                         MyAssertHandler(
                             "c:\\trees\\cod3\\src\\client_mp\\client_mp.h",
@@ -399,6 +452,16 @@ char CL_DispatchConnectionlessPacket(int localClientNum, netadr_t from, msg_t *m
         if (!CL_ChallengeResponseAllowed(localClientNum, from)
             || !ReadHandshakeInteger(v5, &challenge)) return 0;
         CL_ResetConnectionHandshake(localClientNum);
+		CL_Cod4x_ResetConnection(clcc);
+        xproto::XProtoChallenge parsedChallenge;
+        const size_t safeLineLen = (commandLine && commandLineLength > 0) ? static_cast<size_t>(commandLineLength) : 0u;
+        const bool isXProto = xproto::ParseXProtoChallenge(commandLine, safeLineLen, &parsedChallenge);
+        clcc->xprotoMode = isXProto ? 1 : 0;
+        clcc->xprotoLevel = isXProto ? parsedChallenge.level : 0;
+        if (isXProto)
+        {
+            Com_Printf(CON_CHANNEL_CLIENT, "CoD4x server detected (xproto %u)\n", clcc->xprotoLevel);
+        }
         clcc->challenge = challenge;
         clientUIActives[localClientNum].connectionState = CA_CHALLENGING;
         clcc->connectPacketCount = 0;

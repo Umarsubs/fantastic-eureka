@@ -15,6 +15,7 @@
 #include <devgui/devgui.h>
 
 
+
 const dvar_t *cl_stanceHoldTime;
 const dvar_t *cl_analog_attack_threshold;
 const dvar_t *cl_yawspeed;
@@ -168,14 +169,12 @@ void CL_WritePacket(int localClientNum)
 
     LargeLocal compressedBuf_large_local(2048);
 
-    //compressedBuf = (uint8_t (*)[2048])LargeLocal::GetBuf(&compressedBuf_large_local);
     compressedBuf = (uint8_t (*)[2048])compressedBuf_large_local.GetBuf();
     clc = CL_GetLocalClientConnection(localClientNum);
 
     connstate = CL_GetLocalClientConnectionState(localClientNum);
     if (clc->demoplaying || connstate == CA_CINEMATIC || connstate == CA_LOGO || connstate == CA_SENDINGSTATS)
     {
-        //LargeLocal::~LargeLocal(&compressedBuf_large_local);
         return;
     }
     else
@@ -186,9 +185,20 @@ void CL_WritePacket(int localClientNum)
         cmd = &nullcmd;
         memset(&buf, 0, sizeof(buf));
         MSG_Init(&buf, data, 2048);
-        MSG_WriteByte(&buf, LocalClientGlobals->serverId);
-        MSG_WriteLong(&buf, clc->serverMessageSequence);
-        MSG_WriteLong(&buf, clc->serverCommandSequence);
+        if (clc->xprotoMode == 1)
+        {
+            const int32_t cfgSeq = clc->cod4x ? clc->cod4x->serverConfigDataSequence : 0;
+            MSG_WriteLong(&buf, LocalClientGlobals->serverId);
+            MSG_WriteLong(&buf, clc->serverMessageSequence);
+            MSG_WriteLong(&buf, clc->serverCommandSequence);
+            MSG_WriteLong(&buf, cfgSeq);
+        }
+        else
+        {
+            MSG_WriteByte(&buf, LocalClientGlobals->serverId);
+            MSG_WriteLong(&buf, clc->serverMessageSequence);
+            MSG_WriteLong(&buf, clc->serverCommandSequence);
+        }
         for (i = clc->reliableAcknowledge + 1; i <= clc->reliableSequence; ++i)
         {
             MSG_WriteBits(&buf, 2, 3u);
@@ -262,26 +272,25 @@ void CL_WritePacket(int localClientNum)
                 LocalClientGlobals->cgameMovementDir);
         }
         MSG_WriteBits(&buf, 3, 3u);
-        if (buf.cursize < 9)
+        const int compressionStart = (clc->xprotoMode == 1) ? 16 : 9;
+        if (buf.cursize < compressionStart)
             MyAssertHandler(".\\client_mp\\cl_input.cpp", 2063, 0, "%s", "buf.cursize >= CL_ENCODE_START");
         v3 = buf.data;
 
-        // Copy the 9-byte uncompressed message header (CL_ENCODE_START) verbatim
-        // before the compressed bit stream begins. Bytes 0-3 + 4-7 as ints, byte 8 raw.
+        // Copy the uncompressed message header (9 bytes legacy, 16 bytes xproto) verbatim
+        // before the compressed bit stream begins.
         v4 = (uint8_t *)compressedBuf;
-        *(uint32_t *)compressedBuf = *(uint32_t *)buf.data;
-        *((uint32_t *)v4 + 1) = *((uint32_t *)v3 + 1);
-        v4[8] = v3[8];
+        memcpy(v4, v3, compressionStart);
         if (buf.cursize > 0x800u)
             Com_Error(ERR_DROP, "Overflow compressed msg buf in CL_WritePacket()");
         compressedSize = MSG_WriteBitsCompress(
             0,
-            (const uint8_t *)buf.data + 9,
-            &(*compressedBuf)[9],
-            buf.cursize - 9,
-            sizeof(*compressedBuf) - 9)
-            + 9;
-        if (compressedSize < 9)
+            (const uint8_t *)buf.data + compressionStart,
+            &(*compressedBuf)[compressionStart],
+            buf.cursize - compressionStart,
+            sizeof(*compressedBuf) - compressionStart)
+            + compressionStart;
+        if (compressedSize < compressionStart)
             Com_Error(ERR_DROP, "Overflow compressed msg buf in CL_WritePacket()");
         packetNum = clc->netchan.outgoingSequence & 0x1F;
         LocalClientGlobals->outPackets[packetNum].p_realtime = cls.realtime;
@@ -296,9 +305,9 @@ void CL_WritePacket(int localClientNum)
         CL_Netchan_Transmit(&clc->netchan, (uint8_t *)compressedBuf, compressedSize);
         while (clc->netchan.unsentFragments)
             CL_Netchan_TransmitNextFragment(&clc->netchan);
-        //LargeLocal::~LargeLocal(&compressedBuf_large_local);
     }
 }
+
 
 void CL_SendCmd(int localClientNum)
 {

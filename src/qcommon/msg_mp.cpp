@@ -1265,6 +1265,20 @@ double MSG_ReadOriginFloat(int bits, msg_t *msg, float oldValue)
     int roundedCenter; // [esp+8h] [ebp-14h]
     int index; // [esp+Ch] [ebp-10h]
 
+#if !(defined(__linux__) || defined(__APPLE__) || defined(__vita__)) || !defined(KISAK_DEDICATED)
+    if (!com_sv_running || !com_sv_running->current.enabled)
+    {
+        const clientConnection_t *clc = &clientConnections[0];
+        if (clc && clc->xprotoMode == 1)
+        {
+            const int32_t rawBits = MSG_ReadLong(msg);
+            float outVal;
+            memcpy(&outVal, &rawBits, sizeof(outVal));
+            return outVal;
+        }
+    }
+#endif
+
     if (MSG_ReadBit(msg))
     {
         if (bits == -92)
@@ -1296,6 +1310,20 @@ double MSG_ReadOriginZFloat(msg_t *msg, float oldValue)
 {
     int roundedCenter; // [esp+8h] [ebp-10h]
 
+#if !(defined(__linux__) || defined(__APPLE__) || defined(__vita__)) || !defined(KISAK_DEDICATED)
+    if (!com_sv_running || !com_sv_running->current.enabled)
+    {
+        const clientConnection_t *clc = &clientConnections[0];
+        if (clc && clc->xprotoMode == 1)
+        {
+            const int32_t rawBits = MSG_ReadLong(msg);
+            float outVal;
+            memcpy(&outVal, &rawBits, sizeof(outVal));
+            return outVal;
+        }
+    }
+#endif
+
     if (MSG_ReadBit(msg))
     {
 #if !(defined(__linux__) || defined(__APPLE__) || defined(__vita__)) || !defined(KISAK_DEDICATED)
@@ -1312,6 +1340,7 @@ double MSG_ReadOriginZFloat(msg_t *msg, float oldValue)
         return (float)((double)(MSG_ReadBits(msg, 7u) - 64) + oldValue);
     }
 }
+
 
 int MSG_ReadDeltaEntity(msg_t *msg, int time, const entityState_s *from, entityState_s *to, uint32_t number)
 {

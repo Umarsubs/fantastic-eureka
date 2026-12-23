@@ -10,3 +10,4 @@ extern int32_t autoupdateChecked;
 // after this session actually emitted an authenticated request to that endpoint.
 void CL_ResetConnectionHandshake(int localClientNum);
 bool CL_ChallengeResponseAllowed(int localClientNum, netadr_t from);
+char CL_DispatchConnectionlessPacket(int localClientNum, netadr_t from, struct msg_t *msg, int32_t time, const char *commandLine, int commandLineLength);

@@ -70,9 +70,15 @@ void CL_Netchan_TransmitNextFragment(netchan_t *chan)
 
 void CL_Netchan_Transmit(netchan_t *chan, uint8_t *data, int length)
 {
-    CL_Netchan_Encode(data + 9, length - 9);
+    const clientConnection_t *clc = CL_GetLocalClientConnection(0);
+    const int encryptionStart = (clc && clc->xprotoMode == 1) ? 16 : 9;
+    if (length > encryptionStart)
+    {
+        CL_Netchan_Encode(data + encryptionStart, length - encryptionStart);
+    }
     Netchan_Transmit(chan, length, (char *)data);
 }
+
 
 void CL_Netchan_AddOOBProfilePacket(int localClientNum, int iLength)
 {

@@ -36,6 +36,8 @@ set(CGAME_MP
 
 set(CLIENT_MP
     "${SRC_DIR}/client_mp/cl_auth.cpp"
+	"${SRC_DIR}/client_mp/cl_cod4x_mp.cpp"
+    "${SRC_DIR}/client_mp/cl_cod4x_mp.h"
     "${SRC_DIR}/client_mp/cl_keycode.cpp"
     "${SRC_DIR}/client_mp/cl_keycode.h"
     "${SRC_DIR}/client_mp/cl_connection_mp.cpp"
@@ -161,6 +163,8 @@ set(QCOMMON
     "${SRC_DIR}/qcommon/msg_mp.h"
     "${SRC_DIR}/qcommon/net_chan_mp.cpp"
     "${SRC_DIR}/qcommon/net_chan_mp.h"
+    "${SRC_DIR}/qcommon/net_reliable_mp.cpp"
+    "${SRC_DIR}/qcommon/net_reliable_mp.h"
     "${SRC_DIR}/qcommon/sv_msg_write_mp.cpp"
     "${SRC_DIR}/qcommon/sv_msg_write_mp.h"
 )
