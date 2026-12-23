@@ -316,6 +316,7 @@ struct Cod4xConnState
     bool hasLastRealtime = false;
     int32_t serverConfigDataSequence = 0;
     gameState_t extGameState{};
+	bool statsDoneSent = false;
 };
 
 
